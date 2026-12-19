@@ -1,0 +1,340 @@
+// ==UserScript==
+// @name         WikiMasters - Images manquantes
+// @namespace    local.wikimasters.images
+// @version      1.1.1
+// @description  Affichage local des images Wikimedia manquantes, sans actions de jeu.
+// @match        https://www.wiki-masters.com/*
+// @match        https://wiki-masters.com/*
+// @run-at       document-idle
+// @grant        GM_xmlhttpRequest
+// @connect      wikipedia.org
+// @connect      fr.wikipedia.org
+// @connect      en.wikipedia.org
+// @connect      www.wikidata.org
+// @connect      commons.wikimedia.org
+// @connect      upload.wikimedia.org
+// @connect      thumb.wikimedia.org
+// @noframes
+// ==/UserScript==
+
+// Adapté de WikiMasters Toolbox (LeadOn), features/wiki-images.js et site-dom.js.
+// https://github.com/LeadOn/Wikimasters-Toolbox
+// Usage personnel. Le projet original avertit d'un risque de sanction lié aux scripts
+//. Cette version ne lit ni ne modifie le trafic de WikiMasters.
+(() => {
+'use strict';
+const PREFIX = 'wm-images-only-v11:';
+const load = async (key, fallback) => { try { return JSON.parse(localStorage.getItem(PREFIX + key)) ?? fallback; } catch { return fallback; } };
+const update = async (key, fallback, fn) => { try { localStorage.setItem(PREFIX + key, JSON.stringify(fn(await load(key, fallback)))); } catch {} };
+const remove = async (key) => { try { localStorage.removeItem(PREFIX + key); } catch {} };
+function createLimiter(max) {
+  let active = 0; const queue = [];
+  function next() {
+    while (active < max && queue.length) {
+      active++; const {fn, resolve, reject} = queue.shift();
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => { active--; next(); });
+    }
+  }
+  return fn => new Promise((resolve, reject) => { queue.push({fn, resolve, reject}); next(); });
+}
+// Images de remplacement pour les cartes sans image, cherchées sur Wikimedia (requêtes anonymes,
+// sans cookie ni référent), de la source la plus fiable à la plus approximative :
+//   1. image principale de l'article sur Wikipédia en français ;
+//   2. image de l'élément Wikidata (P18) ;
+//   3. recherche anglaise désactivée ;
+//   4. photo d'un de ses membres (duo, groupe : « composé de », P527) ;
+//   5. affiche, logo, blason ou drapeau de l'élément Wikidata ;
+//   6. image principale de l'article dans une autre langue, trouvé par les liens de l'élément
+//      Wikidata (quelques Wikipédias au plus, des plus suivies aux plus petites) ;
+//   7. toute autre image de l'élément Wikidata (« image apparentée », vue aérienne, sceau, structure
+//      chimique…, la signature en dernier) ;
+//   8. carte de localisation (lieux) ;
+//   9. en dernier recours, l'image d'un élément Wikidata lié qui représente le sujet : son éponyme
+//      (« nommé d'après »), l'œuvre adaptée, la série ou la franchise, l'interprète, l'auteur ou le
+//      créateur, le sujet traité, l'organisation mère.
+// (Les photos d'une catégorie Commons, trop souvent sans rapport avec le sujet, ne sont pas utilisées.)
+// Une page d'homonymie n'a pas d'image.
+// Prudence : seules les images principales des articles de Wikipédia (1, 3 et 6) sont choisies et
+// filtrées par ses éditeurs. Pour un sujet sensible (sexualité, chirurgie, maladie, violence, mort…),
+// on s'en tient à celle du français ; pour les autres, chaque fichier de Wikidata
+// ou d'une autre Wikipédia est vérifié contre la liste des images à ne pas afficher de Wikipédia en
+// anglais (MediaWiki:Bad image list). Une autre Wikipédia illustre souvent un lieu par la carte
+// vierge de son pays, un article sans photo par une image « manquante » : elles sont écartées.
+// Résultats mis en cache ; une recherche sans résultat est refaite au bout d'une semaine, ou dès
+// qu'une source a été ajoutée (SOURCES), une recherche interrompue par le réseau à la prochaine demande.
+// Les requêtes s'identifient (Api-User-Agent, comme le demande Wikimedia) et s'arrêtent une minute
+// quand Wikimedia signale trop de requêtes.
+
+const KEY = "wikiImages";
+const WIDTH = 640;
+const MISS_TTL = 7 * 24 * 3600 * 1000;
+// Version des sources : à augmenter quand une source est ajoutée, pour refaire les recherches vaines
+const SOURCES = 4;
+// Propriétés Wikidata essayées après l'article anglais, dans cet ordre
+const FALLBACK_PROPS = ["P3383", "P154", "P94", "P41"]; // affiche, logo, blason, drapeau
+const MAP_PROP = "P242"; // carte de localisation
+// Autres fichiers de l'élément (7) : toute propriété de type fichier, « image apparentée » d'abord et
+// signature en dernier, sauf l'image principale, celles déjà essayées, les cartes et la tombe
+const RELATED_IMAGE = "P6802";
+const SIGNATURE = "P109";
+const NOT_OTHER = new Set(["P18", ...FALLBACK_PROPS, MAP_PROP, "P1943", "P1621", "P15", "P181", "P1846", "P491", "P207", "P1442"]);
+// Éléments liés : membres d'un duo ou d'un groupe (« composé de », 4) ; en dernier recours (9),
+// éponyme, œuvre adaptée, série, franchise, interprète, auteur, créateur, compositeur, sujet
+// principal, organisation mère
+const MEMBER_PROPS = ["P527"];
+const LINKED_PROPS = ["P138", "P144", "P179", "P8345", "P175", "P50", "P170", "P86", "P921", "P749"];
+const MAX_LINKED = 4;
+// Autres Wikipédias, par ordre de préférence : les éditions les plus suivies (pas celles qu'un robot
+// remplit d'articles de lieux illustrés par une carte vierge). Avec l'anglais, 50 au plus (sitefilter).
+const OTHER_WIKIS = ["de", "es", "it", "nl", "pt", "ru", "pl", "sv", "ja", "zh", "uk", "cs", "ca", "fi", "no", "da", "hu", "ro", "ar", "fa", "he", "tr", "ko", "vi", "id", "el", "sr", "bg", "ka", "hy", "eu", "gl", "et", "lt", "lv", "sk", "sl", "hr", "be", "kk", "th", "hi", "bn"];
+const MAX_WIKIS = 5;
+// Fichier sans rapport avec le sujet : carte, image « manquante », fichier qui n'est pas une image
+const GENERIC = /(^|[^a-z])(maps?|locator)([^a-z]|$)|missing|falta[\W_]imag|ne[\W_]havas|no[\W_]?image|sin[\W_]imagen|kein[\W_]bild|replace[\W_]this|image[\W_]manquante|placeholder|silhouette|silueta|\.(pdf|djvu|ogv|webm|ogg|oga|mp3|wav|flac|midi?|opus|stl)$/i;
+// Sujet sensible, d'après le titre et la description courte de la carte
+const SENSITIVE = /\bsex|porno|érot|nudit|\bnue?s?\b|génit|pénis|vagin|vulv|clitor|\banus\b|\banal\b|mammaire|prostitu|fétich|bdsm|masturb|orgasm|chirurg|opératoire|amputa|plastie\b|ectomie\b|maladie|syndrome|infection|tumeur|cancer|lésion|blessure|cadavre|autopsie|décapit|exécution|torture|massacre|génocide|suicide|meurtre|assassinat|tuerie|mutila|accouchement|fœtus|foetus|avortement|nécro|charnier/iu;
+const AGENT = `WikiMastersToolbox/1.1.1-standalone (https://github.com/LeadOn/Wikimasters-Toolbox)`;
+const PAUSE = 60 * 1000;
+let pausedUntil = 0;
+
+const memory = new Map(); // titre → url, null (aucune image) ou promesse en cours
+const fresh = new Map(); // résultats à enregistrer : titre → {u, t, v}
+const limit = createLimiter(2);
+const loaded = load(KEY, {}).then((saved) => {
+  const now = Date.now();
+  for (const [title, e] of Object.entries(saved || {})) {
+    if (memory.has(title) || !e) continue;
+    if (e.u || (e.v === SOURCES && now - e.t < MISS_TTL)) memory.set(title, e.u || null);
+  }
+});
+// Cache de l'ancienne version (Wikipédia en français seulement) : ses « aucune image » sont à revoir
+remove("wikiThumbs").catch(() => {});
+
+let saveTimer = null;
+function persist() {
+  saveTimer ||= setTimeout(() => {
+    saveTimer = null;
+    const entries = [...fresh];
+    fresh.clear();
+    update(KEY, {}, (stored) => ({...stored, ...Object.fromEntries(entries)})).catch(() => {});
+  }, 3000);
+}
+
+class NetworkError extends Error {}
+
+async function api(host, params) {
+  if (Date.now() < pausedUntil) throw new NetworkError();
+  const url = `https://${host}/w/api.php?${new URLSearchParams({format: "json", formatversion: "2", origin: "*", ...params})}`;
+  return new Promise((resolve, reject) => {
+    GM_xmlhttpRequest({method: "GET", url, anonymous: true, timeout: 15000,
+      headers: {"Api-User-Agent": AGENT},
+      onload(r) {
+        if (r.status === 429) pausedUntil = Date.now() + PAUSE;
+        if (r.status !== 200) return reject(new NetworkError());
+        try { const data = JSON.parse(r.responseText); if (data.error) throw new Error(); resolve(data); }
+        catch { reject(new NetworkError()); }
+      }, onerror: () => reject(new NetworkError()), ontimeout: () => reject(new NetworkError())
+    });
+  });
+}
+
+// Seules les images servies par Wikimedia sont acceptées (les miniatures viennent de thumb.wikimedia.org,
+// une image plus petite que la taille demandée d'upload.wikimedia.org)
+const safe = (src) => (typeof src === "string" && /^https:\/\/(upload|thumb|commons)\.wikimedia\.org\//.test(src) ? src : null);
+const fileUrl = (name) => `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(name)}?width=${WIDTH}`;
+
+async function pageImage(host, title) {
+  const data = await api(host, {action: "query", redirects: "1", prop: "pageimages|pageprops", piprop: "thumbnail|name", pithumbsize: String(WIDTH), pilicense: "any", ppprop: "wikibase_item|disambiguation", titles: title});
+  const page = data?.query?.pages?.[0];
+  if (!page || page.missing) return {};
+  return {src: safe(page.thumbnail?.source), name: page.pageimage || null, qid: page.pageprops?.wikibase_item || null, disambiguation: page.pageprops?.disambiguation !== undefined};
+}
+
+// Valeur retenue d'une propriété Wikidata : rang « préféré » d'abord, jamais « obsolète »
+function claimValue(entity, prop) {
+  const claims = (entity?.claims?.[prop] || []).filter((c) => c.rank !== "deprecated" && c.mainsnak?.datavalue);
+  const best = claims.find((c) => c.rank === "preferred") || claims[0];
+  const value = best?.mainsnak.datavalue.value;
+  return typeof value === "string" ? value : null;
+}
+
+const entities = (ids, props, sites = []) => api("www.wikidata.org", {action: "wbgetentities", ids: ids.join("|"), props, ...(sites.length && {sitefilter: sites.join("|")})});
+
+// Fichier autorisé : absent de la liste des images à ne pas afficher de Wikipédia en anglais
+async function allowed(name) {
+  const data = await api("en.wikipedia.org", {action: "query", prop: "imageinfo", iiprop: "badfile", titles: `File:${name}`});
+  const page = data?.query?.pages?.[0];
+  return !page?.badfile && !page?.imageinfo?.some(i => i.badfile);
+}
+
+const fileImage = async (name) => (name && (await allowed(name)) ? fileUrl(name) : null);
+
+// Premier fichier autorisé de la liste (noms de fichiers, null ignorés)
+async function firstImage(names) {
+  for (const name of names) {
+    const image = await fileImage(name);
+    if (image) return image;
+  }
+  return null;
+}
+
+// Autres fichiers de l'élément (voir NOT_OTHER), sans les cartes, sons et vidéos (GENERIC)
+function otherFiles(entity) {
+  const order = (p) => (p === RELATED_IMAGE ? 0 : p === SIGNATURE ? 2 : 1);
+  return Object.keys(entity?.claims || {})
+    .filter((p) => !NOT_OTHER.has(p) && entity.claims[p].some((c) => c.mainsnak?.datatype === "commonsMedia"))
+    .sort((a, b) => order(a) - order(b))
+    .map((p) => claimValue(entity, p))
+    .filter((name) => name && !GENERIC.test(name));
+}
+
+// Photo, sinon logo, des éléments liés par ces propriétés (MAX_LINKED éléments au plus)
+async function linkedImages(entity, props) {
+  const ids = props.flatMap((p) => (entity?.claims?.[p] || []).filter((c) => c.rank !== "deprecated").map((c) => c.mainsnak?.datavalue?.value?.id));
+  const unique = [...new Set(ids.filter(Boolean))].slice(0, MAX_LINKED);
+  if (!unique.length) return [];
+  const data = await entities(unique, "claims");
+  return unique.flatMap((id) => [claimValue(data?.entities?.[id], "P18"), claimValue(data?.entities?.[id], "P154")]);
+}
+
+// Image principale de l'article dans d'autres langues (liens de l'élément Wikidata)
+async function otherWikiImage(entity) {
+  const links = OTHER_WIKIS.map((lang) => [lang, entity?.sitelinks?.[`${lang}wiki`]?.title]).filter(([, title]) => title);
+  for (const [lang, title] of links.slice(0, MAX_WIKIS)) {
+    const page = await pageImage(`${lang}.wikipedia.org`, title);
+    if (page.src && page.name && !GENERIC.test(page.name) && (await allowed(page.name))) return page.src;
+  }
+  return null;
+}
+
+
+// context : description courte de la carte, pour reconnaître un sujet sensible
+// Renvoie une url, null (aucune image), ou undefined (réseau indisponible : rien n'est mémorisé)
+async function findWikiImage(title, context = "") {
+  try {
+    const fr = await pageImage("fr.wikipedia.org", title);
+    if (fr.disambiguation) return null;
+    if (fr.src) return fr.src;
+    if (!fr.qid) return null;
+    const cautious = SENSITIVE.test(`${title} ${context}`);
+
+    const data = await entities([fr.qid], "claims|sitelinks", OTHER_WIKIS.map((lang) => `${lang}wiki`));
+    const entity = data?.entities?.[fr.qid];
+    if (!cautious) {
+      const image = await fileImage(claimValue(entity, "P18"));
+      if (image) return image;
+    }
+    if (cautious) return null;
+    return (
+      (await firstImage(await linkedImages(entity, MEMBER_PROPS))) ||
+      (await firstImage(FALLBACK_PROPS.map((p) => claimValue(entity, p)))) ||
+      (await otherWikiImage(entity)) ||
+      (await firstImage([...otherFiles(entity), claimValue(entity, MAP_PROP)])) ||
+      (await firstImage(await linkedImages(entity, LINKED_PROPS)))
+    );
+  } catch (e) {
+    if (e instanceof NetworkError) return undefined;
+    return null;
+  }
+}
+
+// Image déjà connue (synchrone) : url, null, ou undefined si elle n'a pas encore été cherchée
+function knownWikiImage(title) {
+  const v = memory.get(title);
+  return v instanceof Promise ? undefined : v;
+}
+
+async function wikiImage(title, context = "") {
+  await loaded;
+  if (memory.has(title)) return memory.get(title);
+  const promise = limit(() => findWikiImage(title, context));
+  memory.set(title, promise);
+  const src = await promise;
+  if (src === undefined) {
+    memory.delete(title);
+    return null;
+  }
+  memory.set(title, src);
+  fresh.set(title, {u: src, t: Date.now(), v: SOURCES});
+  persist();
+  return src;
+}
+
+
+// Compatibilité DOM avec WMCF Legacy, sans reprendre son code ni son CSS.
+const MEDIA = '[class*="h-[45%]"]';
+const DETAILS = '[class*="top-[45%]"]';
+const MARK = 'data-wm-images-fallback';
+const pending = new WeakMap(), failed = new WeakMap();
+const observed = new Set(), visible = new WeakSet();
+let timer;
+function schedule() { if (!timer) timer = setTimeout(() => { timer = null; scan(); }, 180); }
+const observer = new IntersectionObserver(entries => {
+  for (const e of entries) e.isIntersecting ? visible.add(e.target) : visible.delete(e.target);
+  schedule();
+});
+function read(media) {
+  let root = media.parentElement;
+  for (let i = 0; root && i < 3; i++, root = root.parentElement) {
+    const details = root.querySelector(DETAILS);
+    const heading = details?.querySelector('h2,h3');
+    if (!heading || !details.querySelector('.lucide-swords') || !details.querySelector('.lucide-shield')) continue;
+    if (root.querySelectorAll(DETAILS).length !== 1) return null;
+    let title = heading.textContent.trim();
+    for (const a of root.querySelectorAll('a[href]')) {
+      try { const u = new URL(a.href); if (u.hostname === 'fr.wikipedia.org' && u.pathname.startsWith('/wiki/') && !a.hasAttribute('data-wmcf-fa-credit')) { title = decodeURIComponent(u.pathname.slice(6)).replaceAll('_',' '); break; } } catch {}
+    }
+    const placeholder = media.querySelector('img.object-contain.opacity-70, img[alt="WikiMasters"]');
+    const hidden = '[hidden],[aria-hidden="true"],[aria-busy="true"],[data-hide-image="true"],[data-image-hidden="true"]';
+    const blocked = root.closest(hidden) || root.querySelector('[data-hide-image="true"],[data-image-hidden="true"]') || media.querySelector(`${hidden},button,[role="button"],[role="progressbar"],[class*="backdrop-blur"]`) || /chargement|loading|image\s+(?:masquée?|cachée?|floutée?|sensible)/i.test(media.textContent) || [media,placeholder].filter(Boolean).some(el => { const s = getComputedStyle(el); return s.visibility === 'hidden' || s.display === 'none' || s.filter.includes('blur') || /(?:^|\s)(?:blur|blur-[\w-]+|spoiler)(?:\s|$)/i.test(el.className); });
+    const native = [...media.querySelectorAll('img')].some(img => img !== placeholder && !img.hasAttribute(MARK));
+    return {title, placeholder, blocked, native, context: details.textContent};
+  }
+  return null;
+}
+function scan() {
+  for (const media of observed) if (!media.isConnected) { observer.unobserve(media); observed.delete(media); }
+  let detected = 0, missing = 0;
+  for (const media of document.querySelectorAll(MEDIA)) {
+    const c = read(media); if (!c) continue;
+    detected++;
+    if (!observed.has(media)) { observed.add(media); observer.observe(media); }
+    const old = media.querySelector(`[${MARK}]`);
+    if (old && (old.getAttribute(MARK) !== c.title || c.blocked || c.native)) old.remove();
+    if (!c.title || !c.placeholder || c.blocked || c.native) continue;
+    missing++;
+    if (!visible.has(media) || media.querySelector(`[${MARK}]`) || pending.get(media) === c.title || failed.get(media) === c.title) continue;
+    pending.set(media,c.title);
+    console.debug('[WM Images] Recherche :',c.title);
+    wikiImage(c.title,c.context).then(src => {
+      const now = read(media);
+      if (!src) { failed.set(media,c.title); console.debug('[WM Images] Aucun résultat ou réseau indisponible :',c.title); return; }
+      if (!media.isConnected || now?.title !== c.title || !now.placeholder || now.blocked || now.native || media.querySelector(`[${MARK}]`)) return;
+      const img = document.createElement('img');
+      img.setAttribute(MARK,c.title); img.alt = c.title;
+      img.className = 'absolute inset-0 w-full h-full object-cover';
+      img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;';
+      img.referrerPolicy = 'no-referrer';
+      img.addEventListener('error', () => { failed.set(media,c.title); img.remove(); console.warn('[WM Images] Image inaccessible :',c.title,src); },{once:true});
+      img.addEventListener('load', () => {
+    c.placeholder.style.opacity = '0';
+
+    img.style.setProperty(
+        'object-fit',
+        img.naturalWidth >= img.naturalHeight ? 'contain' : 'cover',
+        'important'
+    );
+    img.style.setProperty('object-position', 'center', 'important');
+
+    console.debug('[WM Images] Image chargée :', c.title);
+}, {once:true});
+      img.src = src; media.append(img);
+    }).catch(e => console.warn('[WM Images]',e)).finally(() => { if (pending.get(media) === c.title) pending.delete(media); });
+  }
+  const status = `${detected} cartes détectées, ${missing} cartes admissibles sans image`;
+  if (status !== scan.last) { console.info('[WM Images]',status); scan.last = status; }
+}
+new MutationObserver(schedule).observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['class','src','hidden','aria-hidden','aria-busy','data-hide-image','data-image-hidden']});
+setInterval(schedule,60000);
+console.info('[WM Images] Version 1.1.1 active');
+schedule();
+})();
